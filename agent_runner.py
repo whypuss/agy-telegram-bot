@@ -904,6 +904,7 @@ async def _run_agy_turn(
     context_window_threshold: Optional[int] = None,
     turn_meta: Optional[dict] = None,
     timeout_override: Optional[int] = None,
+    raw_user_prompt: Optional[str] = None,
 ) -> Tuple[str, Optional[str], Optional[dict]]:
     """
     Execute a turn of the Antigravity Agent for a user (agy backend only).
@@ -1596,18 +1597,21 @@ async def _run_agy_turn(
             "error_detail": err_detail,
         })
 
-    # Background memory extraction and continuous auto-learning from the completed turn
+    # Background memory extraction and continuous auto-learning from the completed turn.
+    # Always feed the clean raw user message (never the auto-compaction handoff wrapper)
+    # so injected summary rules/constraints never false-trigger auto-learning or bloat transcripts.
     if not internal_call and response_text and not response_text.startswith(("❌", "⏳")):
         _reset_agy_rate_limit()
+        clean_user_prompt = raw_user_prompt if raw_user_prompt is not None else prompt
         try:
-            asyncio.create_task(asyncio.to_thread(monitor_and_extract, prompt, response_text))
+            asyncio.create_task(asyncio.to_thread(monitor_and_extract, clean_user_prompt, response_text))
             from learner import auto_learn_from_turn
-            auto_learn_from_turn(user_id, prompt, response_text, notify_callback=on_learn_notify)
+            auto_learn_from_turn(user_id, clean_user_prompt, response_text, notify_callback=on_learn_notify)
         except Exception as e:
             logger.error("Memory extraction or auto-learning not scheduled for this turn: %s: %s",
                          type(e).__name__, e)
         # Record into the rolling cross-backend transcript for handoff
-        append_transcript(user_id, "user", "agy", prompt)
+        append_transcript(user_id, "user", "agy", clean_user_prompt)
         append_transcript(user_id, "assistant", "agy", response_text)
 
     return response_text, new_conv_id, turn_usage
@@ -1762,6 +1766,7 @@ async def run_agent_turn(
                 model=model,
                 on_progress=on_progress,
                 on_learn_notify=on_learn_notify,
+                raw_user_prompt=original_prompt,
             )
             if compaction_events and isinstance(turn_usage, dict):
                 turn_usage = dict(turn_usage)
@@ -1841,6 +1846,7 @@ async def run_agent_turn(
                     auto_compact_threshold=AUTO_COMPACT_THRESHOLD,
                     context_window_threshold=AUTO_COMPACT_CONTEXT_WINDOW_THRESHOLD,
                     turn_meta=turn_meta,
+                    raw_user_prompt=original_prompt,
                 )
             except asyncio.CancelledError:
                 raise

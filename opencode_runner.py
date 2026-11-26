@@ -154,6 +154,7 @@ async def run_opencode_turn(
     on_learn_notify: Optional[Callable[[str], Coroutine]] = None,
     _retried: bool = False,
     internal_call: bool = False,
+    raw_user_prompt: Optional[str] = None,
 ) -> Tuple[str, Optional[str], Optional[dict]]:
     """
     Execute a turn with the local OpenCode backend.
@@ -163,6 +164,7 @@ async def run_opencode_turn(
     """
     oc_model = (model or get_user_oc_model(user_id) or OPENCODE_DEFAULT_MODEL).strip()
     session_id = get_user_oc_session(user_id)
+    clean_user_prompt = raw_user_prompt if raw_user_prompt is not None else prompt
 
     effective_prompt = prompt
     if not session_id:
@@ -183,7 +185,7 @@ async def run_opencode_turn(
         cmd.extend(["--dir", WORKSPACE_DIR])
     if session_id:
         cmd.extend(["-s", session_id])
-    for fpath in _extract_existing_files(prompt):
+    for fpath in _extract_existing_files(clean_user_prompt):
         cmd.extend(["-f", fpath])
     cmd.append(effective_prompt)
 
@@ -432,7 +434,7 @@ async def run_opencode_turn(
                     logger.warning("OpenCode hit context overflow for user %s; auto-compacting and resuming", user_id)
                     from agent_runner import _extract_emergency_summary_from_disk, _build_resumed_task_prompt
                     disk_summary = _extract_emergency_summary_from_disk(
-                        user_id, session_id, original_prompt=prompt
+                        user_id, session_id, original_prompt=clean_user_prompt
                     )
                     reset_user_oc_session(user_id)
                     user_session_usage.pop(user_id, None)
@@ -440,13 +442,13 @@ async def run_opencode_turn(
                     resumed_prompt = (
                         _build_resumed_task_prompt(
                             disk_summary,
-                            prompt,
+                            clean_user_prompt,
                             is_mid_turn=True,
                             continuation_num=1,
                             reason="context_overflow",
                         )
                         if disk_summary
-                        else prompt
+                        else clean_user_prompt
                     )
                     if on_progress:
                         try:
@@ -461,6 +463,7 @@ async def run_opencode_turn(
                         on_learn_notify=on_learn_notify,
                         _retried=True,
                         internal_call=internal_call,
+                        raw_user_prompt=clean_user_prompt,
                     )
                 logger.warning(
                     "opencode exited %s for user %s with no output (detail: %s); retrying once",
@@ -476,7 +479,10 @@ async def run_opencode_turn(
                     user_id=user_id,
                     model=model,
                     on_progress=on_progress,
+                    on_learn_notify=on_learn_notify,
                     _retried=True,
+                    internal_call=internal_call,
+                    raw_user_prompt=clean_user_prompt,
                 )
             logger.warning(
                 "opencode failed for user %s: exit=%s error_events=%s stderr_tail=%s",
@@ -511,13 +517,13 @@ async def run_opencode_turn(
         save_state()
         if not internal_call:
             try:
-                asyncio.create_task(asyncio.to_thread(monitor_and_extract, prompt, response_text))
+                asyncio.create_task(asyncio.to_thread(monitor_and_extract, clean_user_prompt, response_text))
                 from learner import auto_learn_from_turn
-                auto_learn_from_turn(user_id, prompt, response_text, notify_callback=on_learn_notify)
+                auto_learn_from_turn(user_id, clean_user_prompt, response_text, notify_callback=on_learn_notify)
             except Exception:
                 pass
             # Record into the rolling cross-backend transcript for handoff
-            append_transcript(user_id, "user", "opencode", prompt)
+            append_transcript(user_id, "user", "opencode", clean_user_prompt)
             append_transcript(user_id, "assistant", "opencode", response_text)
     else:
         # If this turn failed and we were supposed to be on a fresh session, keep it clean

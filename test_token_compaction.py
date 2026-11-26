@@ -757,6 +757,118 @@ else:
     _reset_uid(uid2)
 
 
+async def test_auto_compact_prompt_isolation_for_learner_and_transcript():
+    """Auto-compacted handoff summaries must NOT leak into auto_learn_from_turn, monitor_and_extract, or user transcript."""
+    print("\n=== Test: Auto-Compact Prompt Isolation (Learner / Memory / Transcript) ===")
+    import agent_runner
+    import opencode_runner
+    from agent_runner import run_agent_turn
+    from session_store import (
+        set_user_conversation,
+        set_user_model,
+        user_session_usage,
+        user_agy_cumulative,
+        user_transcripts,
+    )
+
+    uid = 99916
+    _reset_uid(uid)
+    set_user_model(uid, "Gemini 4 Hydrogen (Medium)")
+    set_user_conversation(uid, "conv-iso-old")
+    user_session_usage[uid] = {"total_tokens": 1_050_000, "input_tokens": 1_000_000, "output_tokens": 50_000, "num_turns": 18}
+    user_agy_cumulative[uid] = {"total_tokens": 1_050_000, "input_tokens": 1_000_000, "output_tokens": 50_000}
+
+    # Summary purposely contains strong correction/policy keywords ("嚴禁", "約束", "不要")
+    noisy_summary = (
+        "### 📋 背景\n- 執行約束提醒：嚴禁對家目錄頂層執行無差別 find，不要再直接重啟。\n"
+        "- 系統路徑：/Users/whypuss/projects/agy-telegram-bot/bot.py"
+    )
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fake_agy = Path(tmpdir) / "fake_agy_iso.py"
+        fake_agy.write_text(
+            f"""#!{sys.executable}
+import json, sys
+def emit(o): print(json.dumps(o, ensure_ascii=False), flush=True)
+emit({{"event": "init", "conversation_id": "conv-iso-new"}})
+emit({{"event": "result", "result": {{
+    "conversation_id": "conv-iso-new", "status": "SUCCESS",
+    "response": "Hi！已切換至全新輕量會話。", "num_turns": 1, "duration_seconds": 0.1,
+    "usage": {{"input_tokens": 5000, "output_tokens": 80, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 5080}}
+}}}})
+""",
+            encoding="utf-8",
+        )
+        os.chmod(fake_agy, 0o755)
+
+        seen_extract = []
+        seen_learn = []
+
+        async def fake_compact(user_id, on_progress=None, seed_fresh_session=True, original_prompt=None, **kw):
+            session_store.reset_user_conversation(user_id)
+            user_session_usage.pop(user_id, None)
+            user_agy_cumulative.pop(user_id, None)
+            return True, noisy_summary, 1_050_000, 0
+
+        with patch.object(agent_runner, "AGY_PATH", str(fake_agy)), \
+             patch.object(agent_runner, "_throttle_agy_call", new=AsyncMock()), \
+             patch.object(agent_runner, "compact_user_conversation", side_effect=fake_compact), \
+             patch("agent_runner.monitor_and_extract", side_effect=lambda p, r: seen_extract.append(p)), \
+             patch("learner.auto_learn_from_turn", side_effect=lambda u, p, r, **kw: seen_learn.append(p)):
+            reply, cid, usage = await run_agent_turn("hi", uid)
+            await asyncio.sleep(0.05)
+
+        check("agy pre-turn compact replied cleanly", "全新輕量會話" in reply)
+        check("agy monitor_and_extract received raw 'hi' only", seen_extract == ["hi"], f"got {seen_extract}")
+        check("agy auto_learn_from_turn received raw 'hi' only", seen_learn == ["hi"], f"got {seen_learn}")
+        user_turns = [t["text"] for t in user_transcripts.get(uid, []) if t.get("role") == "user"]
+        check("agy rolling transcript recorded raw 'hi' without compact wrapper", user_turns == ["hi"], f"got {user_turns}")
+
+    _reset_uid(uid)
+
+    # OpenCode path isolation check
+    uid_oc = 99917
+    _reset_uid(uid_oc)
+    set_user_model(uid_oc, "sensenova/deepseek-v4-flash")
+    session_store.set_user_oc_session(uid_oc, "oc-iso-old")
+    user_session_usage[uid_oc] = {"total_tokens": 1_080_000, "input_tokens": 1_040_000, "output_tokens": 40_000, "num_turns": 15}
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fake_oc = Path(tmpdir) / "fake_oc_iso.py"
+        fake_oc.write_text(
+            f"""#!{sys.executable}
+import json, sys
+print(json.dumps({{"type": "text", "sessionID": "oc-iso-new", "part": {{"text": "Hi from OC!"}}}}, ensure_ascii=False), flush=True)
+print(json.dumps({{"type": "step_finish", "sessionID": "oc-iso-new", "part": {{"tokens": {{"input": 1200, "output": 40}}}}}}, ensure_ascii=False), flush=True)
+""",
+            encoding="utf-8",
+        )
+        os.chmod(fake_oc, 0o755)
+
+        seen_oc_extract = []
+        seen_oc_learn = []
+
+        async def fake_compact_oc(user_id, on_progress=None, seed_fresh_session=True, original_prompt=None, **kw):
+            session_store.reset_user_oc_session(user_id)
+            user_session_usage.pop(user_id, None)
+            return True, noisy_summary, 1_080_000, 0
+
+        with patch.object(opencode_runner, "OPENCODE_PATH", str(fake_oc)), \
+             patch.object(agent_runner, "compact_user_conversation", side_effect=fake_compact_oc), \
+             patch("opencode_runner.monitor_and_extract", side_effect=lambda p, r: seen_oc_extract.append(p)), \
+             patch("learner.auto_learn_from_turn", side_effect=lambda u, p, r, **kw: seen_oc_learn.append(p)):
+            reply_oc, sid_oc, _ = await run_agent_turn("hi", uid_oc)
+            await asyncio.sleep(0.05)
+
+        check("opencode pre-turn compact replied cleanly", "Hi from OC!" in reply_oc and sid_oc == "oc-iso-new")
+        check("opencode monitor_and_extract received raw 'hi' only", seen_oc_extract == ["hi"], f"got {seen_oc_extract}")
+        check("opencode auto_learn_from_turn received raw 'hi' only", seen_oc_learn == ["hi"], f"got {seen_oc_learn}")
+        oc_user_turns = [t["text"] for t in user_transcripts.get(uid_oc, []) if t.get("role") == "user"]
+        check("opencode rolling transcript recorded raw 'hi' without compact wrapper", oc_user_turns == ["hi"], f"got {oc_user_turns}")
+
+    _reset_uid(uid_oc)
+
+
 def main():
     # Isolate STATE_FILE so test runs NEVER pollute live ~/.gemini/tg_bot_state.json
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -777,6 +889,7 @@ def main():
             asyncio.run(test_reactive_context_overflow_rescue_and_resume())
             asyncio.run(test_multi_continuation_and_cancel_priority())
             asyncio.run(test_context_window_guard_and_natural_result_completion())
+            asyncio.run(test_auto_compact_prompt_isolation_for_learner_and_transcript())
         finally:
             session_store.STATE_FILE = orig_state
 

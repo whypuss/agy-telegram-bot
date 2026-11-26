@@ -31,7 +31,7 @@ Re-architected with inspiration from [NousResearch Hermes Agent](https://github.
 - 📤 **Outbound Media Delivery**: Detects generated plots, images, or exported files from agent responses and sends them natively as Telegram photos or documents.
 
 ### 4. 🎛️ Interactive UI & Real-Time Progress
-- **Paginated `/model` Selector**: Clickable inline keyboard buttons to switch instantly between Gemini 3.8 Flash, Gemini 3.7 Flash (High), Claude Opus 4.6 (Thinking), and more.
+- **Paginated `/model` Selector**: Clickable inline keyboard buttons to switch instantly between Gemini 4 Neon / Hydrogen / Argon, Gemini 3.8 Flash, Claude Opus/Sonnet 5.5, and local OpenCode models.
 - **Live Progress Updates**: Continuous typing heartbeat with dynamic status editing reflecting tools (🔧 Tool execution, 🔍 Search, 📄 File read/write, 🧠 Thinking), accompanied by an instant **🛑 Cancel** button.
 
 ### 5. 🧠 Persistent Local Memory System (Hermes Agent Architecture)
@@ -109,6 +109,14 @@ Re-architected with inspiration from [NousResearch Hermes Agent](https://github.
 - **Watchdog Busy Lock**: Watchdog checks `is_agent_active()` and active task marker to prevent killing long-running agent tasks.
 - **Crash & Interruption Recovery Alert**: Bot detects orphaned tasks upon startup after system reboots or crashes, instantly pushing an alert card with task preview to Telegram.
 
+### 15. 📦 >1M Token Auto-Compaction & Seamless Work Continuation (`agent_runner.py` / `opencode_runner.py`)
+- **Three-Layer Autonomous Compaction Loop (enabled by default at 1,000,000 tokens)**:
+  - **Pre-turn Auto-Compaction**: Before starting a turn, if cumulative session tokens hit `AUTO_COMPACT_THRESHOLD`, the bot extracts structured checkpoint memory, opens a fresh lightweight session, and immediately executes the request with injected summary context (zero wasted confirmation turns).
+  - **Mid-turn Tool-Safe Yield & Resume**: Streams live per-step `step_update.usage` (deduplicated by `step_index`). Once cumulative tokens exceed 1M or single-step context window reaches `AUTO_COMPACT_CONTEXT_WINDOW_THRESHOLD` (default `850,000`), waits for in-flight tools to commit cleanly before yielding (never interrupts if the final `result` already completes naturally), compacts state, and resumes unfinished work seamlessly (up to `AUTO_COMPACT_MAX_CONTINUATIONS=5` consecutive continuations per task).
+  - **Reactive Context-Overflow Rescue**: Intercepts `context_length_exceeded`, `prompt is too long`, and `413` (explicitly excluding `429` rate limits), reconstructs the live breakpoint from on-disk `transcript.jsonl`, `task_state.md`, and `SESSIONS.md`, resets the session, and resumes automatically.
+- **Observability & Isolation**: `/usage`, `/status`, and reply footers report auto-compaction thresholds and counts; injected compaction wrappers are strictly isolated from `auto_learn_from_turn`, `monitor_and_extract`, and rolling transcripts.
+- **One-Command Self-Update (`/update`)**: Pulls the latest GitHub release directly from Telegram and reloads cleanly.
+
 ---
 
 ## 📁 Repository Structure
@@ -116,19 +124,19 @@ Re-architected with inspiration from [NousResearch Hermes Agent](https://github.
 ```
 tg-antigravity-bot/
 ├── bot.py                  # Main entry point, Telegram update router & turn pipeline
-├── config.py               # Environment settings, authentication checks & defaults
+├── config.py               # Environment settings, auto-compact thresholds & auth checks
 ├── memory_manager.py       # Local dual-store persistent memory (USER.md / MEMORY.md) & listener
 ├── session_store.py        # Crash-resilient state persistence engine (atomic JSON serialization)
 ├── formatter.py            # MarkdownV2 converter, GFM table wrapper & code-aware chunking
-├── agent_runner.py         # agy CLI subprocess management, stderr streaming & task cancellation
-├── opencode_runner.py      # Local OpenCode backend: NDJSON streaming, session persistence & fallback
-├── workflow_commands.py    # Native workflow & reasoning suite (/plan, /goal, /skills, etc.)
+├── agent_runner.py         # agy CLI runner, live token monitor, >1M auto-compaction & resume
+├── opencode_runner.py      # Local OpenCode backend: NDJSON streaming, overflow rescue & fallback
+├── workflow_commands.py    # Native workflow & reasoning suite + /update self-updater
 ├── learner.py              # Antigravity /learn protocol & dual-track continuous learning engine
-├── media_handler.py        # Inbound media download cache & outbound media detection
-├── ui_components.py        # Model selector inline keyboards, status & help formatters
+├── media_handler.py        # Photo/video/voice/file download cache & outbound media detection
+├── ui_components.py        # Model selector inline keyboards, status, compaction progress & help
 ├── policy_store.py         # Reads and injects standing rules (hand-written and /learn-compiled)
 ├── watchdog.py             # 60s guard: liveness, active-task busy lock & verified restart
-├── test_*.py               # Acceptance test suite (9 test suites, 130+ tests 100% passing)
+├── test_*.py               # Acceptance test suite (10 test suites, 200+ checks 100% passing)
 ├── requirements.txt        # Python package dependencies
 ├── .env.example            # Configuration template
 ├── README.md               # Traditional Chinese documentation
@@ -171,6 +179,12 @@ TELEGRAM_BOT_TOKEN=123456789:ABC-DEF1234ghIkl-zyx57W2v1u123ew11
 ALLOWED_USER_IDS=                           # Leave blank initially, get in Step 4
 PROXY_URL=                                  # Optional: http://127.0.0.1:7890 or socks5://127.0.0.1:1080
 
+# >1M Token Auto-Compaction & Seamless Continuation (enabled by default)
+AUTO_COMPACT_ENABLED=true                   # Auto-compact and resume unfinished work on threshold/overflow
+AUTO_COMPACT_THRESHOLD=1000000              # Cumulative session token trigger threshold (default: 1M)
+AUTO_COMPACT_CONTEXT_WINDOW_THRESHOLD=850000 # Single-step live context window safety ceiling (default: 850k)
+AUTO_COMPACT_MAX_CONTINUATIONS=5            # Max consecutive auto-compaction continuations per task
+
 # Local OpenCode backend (optional: enables local models & auto-fallback)
 ENABLE_OPENCODE_FALLBACK=true               # Auto-retry with local OpenCode when Antigravity fails
 OPENCODE_PATH=                              # Path to opencode executable (auto-detect if blank)
@@ -197,14 +211,15 @@ python bot.py
 | Command | Description |
 |---|---|
 | `/start` | Welcome screen, view User ID and quick start guide |
-| `/usage` | 📊 View session, turn, and total token usage statistics |
-| `/model` | Open interactive button menu to switch AI models with pagination (including local OpenCode models) |
+| `/usage` | 📊 View session, turn, auto-compaction threshold progress, and lifetime token statistics |
+| `/model` | Open interactive button menu to switch AI models with pagination (including Gemini 4 Neon & local OpenCode models) |
 | `/memory` or `/mem` | 🧠 View, search, and manage local persistent memories (`USER.md` / `MEMORY.md`) |
-| `/compact` | 📦 Compact current conversation history while preserving key decisions |
+| `/compact` | 📦 Manually compact conversation history now (also runs automatically with seamless resume at >1M tokens) |
 | `/reset` or `/new` | 🔄 Reset conversation memory and start a fresh session |
-| `/status` | 📈 View agent health, token usage, active model, session ID, workspace, and uptime |
+| `/status` | 📈 View agent health, token usage, auto-compaction settings, active model, session ID, workspace, and uptime |
 | `/cancel` or `/stop` | 🛑 Abort a long-running agent turn immediately |
 | `/steer <text>` | 🔄 Abort the current task, discard accumulated corrections, and restart with a new instruction |
+| `/update` | ⬆️ Pull latest updates from GitHub and reload the bot cleanly |
 | `/clear` | 🧹 Purge local temporary media cache files |
 | `/help` | ❓ Display comprehensive categorized command and feature guide |
 
@@ -438,6 +453,14 @@ rule actually entered the prompt.
 **Root Cause**: The Telegram Bot invokes the agent in CLI single-turn mode (`agy --print`). When the model emits text containing future-tense promises without issuing another tool call, the CLI determines the turn is complete and exits (Exit 0). There is no daemon or persistent timer behind the scenes to resume execution.
 
 **Fix**: Inject an ironclad Autonomous Completion Invariant into `protocol.md` and `agent_runner.py` turn prompts: strictly forbid future-tense promises and mandate continuous tool execution within the active turn until 100% verified.
+
+### 15. Auto-Compaction Summary Injection False-Triggering Auto-Learning & Polluting Memory
+
+**Symptoms**: After a >1M token session triggered pre-turn auto-compaction, a user sending a simple `hi` caused the background `/learn` reviewer to inspect the entire `【前續會話自動壓縮記憶注入】` wrapper as if it were a user correction, writing summary constraint lines into `USER.md` and bloating `user_transcripts`.
+
+**Root Cause**: `run_agent_turn()` wrapped the summary into `current_prompt` before invoking `_run_agy_turn()` / `run_opencode_turn()`, which then passed the wrapped `prompt` instead of `original_prompt` to `auto_learn_from_turn()`, `monitor_and_extract()`, and `append_transcript()`.
+
+**Fix**: Added an explicit `raw_user_prompt` parameter to `_run_agy_turn()` and `run_opencode_turn()` populated with `original_prompt`, strictly isolating system-injected handoff wrappers from background learning, memory extraction, and rolling transcripts.
 
 ---
 

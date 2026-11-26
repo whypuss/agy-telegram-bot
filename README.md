@@ -31,7 +31,7 @@
 - 📤 **生成檔案主動回傳**：若 Agent 在回答中生成圖片或匯出文件，Bot 會自動擷取本機檔案並作為 Telegram 原生附件發送給使用者。
 
 ### 4. 🎛️ 互動式 UI 與即時進度更新
-- **點擊式模型切換器**：輸入 `/model` 即彈出帶分頁的 Inline Keyboard 按鈕，支援 Gemini 4 Hydrogen/Argon、Gemini 3.8 Flash、Claude Opus/Sonnet 5.5 等一鍵切換。
+- **點擊式模型切換器**：輸入 `/model` 即彈出帶分頁的 Inline Keyboard 按鈕，支援 Gemini 4 Neon / Hydrogen / Argon、Gemini 3.8 Flash、Claude Opus/Sonnet 5.5 與最新本地 OpenCode 模型一鍵切換。
 - **即時執行狀態與進度指示**：執行時持續維持 Typing 指示器，並動態解析 Agent 工具調用（🔧 工具執行、🔍 搜尋、📄 檔案讀寫、🧠 思考），附帶「🛑 中止執行 (Cancel)」按鈕。
 
 ### 5. 🧠 本機雙軌持久記憶庫 (Hermes Agent 架構)
@@ -109,6 +109,14 @@
 - **Watchdog 忙碌守護鎖**：在長任務執行期間，Watchdog 偵測到活動進程自動掛起守護重啟，徹底防止長任務被誤殺。
 - **異常重啟主動告警**：若進程遭遇外部強制中斷或機器重啟，Bot 重啟後第一時間在 Telegram 主動發送告警卡片，通知使用者上次任務中斷並附帶任務摘要，絕不讓使用者乾等。
 
+### 15. 📦 超百萬 Token 自動壓縮與無縫續做引擎 (`agent_runner.py` / `opencode_runner.py`)
+- **三道自動觸發閉環（預設開啟，門檻 1,000,000 tokens）**：
+  - **Pre-turn 自動壓縮**：新請求送出前，若活躍會話累積已達 `AUTO_COMPACT_THRESHOLD`，自動提煉核心記憶並開啟全新輕量會話，直接攜帶摘要執行任務（免額外空確認回合）。
+  - **Mid-turn 工具原子安全點讓出與續做**：即時監控 `agy --output-format stream-json` 之每步 `step_update.usage`（按 `step_index` 去重）。當累積超過 1M tokens 或單步實時上下文視窗觸及 `AUTO_COMPACT_CONTEXT_WINDOW_THRESHOLD`（預設 850,000），自動等待進行中工具全部安全落盤才優雅讓出，若該步剛好已自然收尾產出 `result` 則不打斷；讓出後立刻提煉斷點並於新會話自動接回未完成工作（單次任務最高連續續做 `AUTO_COMPACT_MAX_CONTINUATIONS=5` 次）。
+  - **Reactive 上下文溢出救援**：當後端報 `context_length_exceeded`、`prompt is too long` 或 `413`（精準排除 429 限流），直接從本機磁碟 `transcript.jsonl`、`task_state.md` 與 `SESSIONS.md` 提取實況斷點（含已執行工具與思維脈絡），重置會話並自動續做。
+- **狀態透明與隔離防護**：`/usage`、`/status` 與回覆頁尾即時顯示自動壓縮進度與次數；壓縮摘要注入層與背景自動學習／記憶抽取嚴格隔離，避免壓縮摘要文字誤觸發 `/learn` 或污染滾動對話紀錄。
+- **一鍵自更新 (`/update`)**：支援在 Telegram 直接下達 `/update` 拉取 GitHub 最新版本、安裝更新並安全重載服務。
+
 ---
 
 ## 📁 模組化專案架構
@@ -116,19 +124,19 @@
 ```
 tg-antigravity-bot/
 ├── bot.py                  # 核心應用程式入口、Telegram Update 路由與批次調度
-├── config.py               # 環境變數載入、設定解析與權限校驗
+├── config.py               # 環境變數載入、自動壓縮門檻設定與權限校驗
 ├── memory_manager.py       # 本機持久記憶雙軌庫 (USER.md/MEMORY.md)、持續監聽與快照注入
 ├── session_store.py        # 會話與進程抗掉線持久化狀態儲存庫 (JSON 磁碟原子寫入)
 ├── formatter.py            # Telegram MarkdownV2 轉換、GFM 表格重構與代碼感知分段
-├── agent_runner.py         # agy CLI 子進程管理、stderr 即時解析與任務中止機制
-├── opencode_runner.py      # 本地 OpenCode 後端：NDJSON 串流、Session 持久化與備援執行
-├── workflow_commands.py    # Antigravity 原生工作流程與推理指令集 (/plan, /goal, /skills 等 10 項)
+├── agent_runner.py         # agy CLI 子進程管理、即時 Token 監控、超百萬自動壓縮與無縫續做
+├── opencode_runner.py      # 本地 OpenCode 後端：NDJSON 串流、Session 持久化、溢出救援與備援
+├── workflow_commands.py    # Antigravity 原生工作流程、推理指令集與 /update 自更新
 ├── learner.py              # Antigravity /learn 協議與雙軌持續自動學習引擎
-├── media_handler.py        # 照片、語音、檔案下載快取與本機生成媒體偵測
-├── ui_components.py        # 模型切換 Inline Keyboard、狀態與說明卡片排版
+├── media_handler.py        # 照片、影片、語音、檔案下載快取與本機生成媒體偵測
+├── ui_components.py        # 模型切換 Inline Keyboard、狀態、自動壓縮進度與說明卡片
 ├── policy_store.py         # 行為準則讀取與注入（手寫規則與 /learn 編譯規則）
 ├── watchdog.py             # 60 秒守護：存活、忙碌狀態保護與可驗證重啟
-├── test_*.py               # 全套單元測試矩陣 (130+ 項測試 100% 通過)
+├── test_*.py               # 全套單元測試矩陣 (10 套測試、200+ 項驗收 100% 通過)
 ├── requirements.txt        # Python 依賴清單
 ├── .env.example            # 設定檔範本
 └── README.md               # 說明文件
@@ -168,6 +176,12 @@ TELEGRAM_BOT_TOKEN=123456789:ABC-DEF1234ghIkl-zyx57W2v1u123ew11
 ALLOWED_USER_IDS=                           # 先留空，步驟 4 取得
 PROXY_URL=                                  # 若在大陸地區可設定 http://127.0.0.1:7890
 
+# 超百萬 Token 自動壓縮與無縫續做（預設開啟）
+AUTO_COMPACT_ENABLED=true                   # 超過門檻或上下文溢出時自動壓縮並接續工作
+AUTO_COMPACT_THRESHOLD=1000000              # 會話累積 Token 觸發門檻（預設 100 萬）
+AUTO_COMPACT_CONTEXT_WINDOW_THRESHOLD=850000 # 單步實時上下文視窗硬防線（預設 85 萬）
+AUTO_COMPACT_MAX_CONTINUATIONS=5            # 單次任務最多連續自動壓縮續做次數
+
 # 本地 OpenCode 後端（可選，啟用本機模型與自動備援）
 ENABLE_OPENCODE_FALLBACK=true               # Antigravity 失敗時自動用本地 OpenCode 重試
 OPENCODE_PATH=                              # opencode 可執行檔路徑（留空自動尋找）
@@ -194,14 +208,15 @@ python bot.py
 | 指令 | 說明 |
 |---|---|
 | `/start` | 歡迎頁面、查看目前 User ID 與快速導覽 |
-| `/usage` | 📊 查看當前會話、最近單輪與全域累計的 Token 用量統計 |
-| `/model` | 開啟互動式選單切換 AI 模型（支援點擊切換與分頁，含本地 OpenCode 模型） |
+| `/usage` | 📊 查看當前會話、最近單輪、自動壓縮門檻進度與全域累計 Token 統計 |
+| `/model` | 開啟互動式選單切換 AI 模型（支援點擊切換與分頁，含 Gemini 4 Neon 與本地 OpenCode 模型） |
 | `/memory` 或 `/mem` | 🧠 查看、搜尋與手動管理本機持久記憶 (`USER.md` / `MEMORY.md`) |
-| `/compact` | 📦 壓縮當前會話上下文（提煉決策並瘦身） |
+| `/compact` | 📦 手動立即壓縮當前會話上下文（系統亦會在超 100 萬 Token 時全自動壓縮並無縫續做） |
 | `/reset` 或 `/new` | 🔄 重置當前對話記憶，開啟全新 Session |
-| `/status` | 📈 查看目前 Agent 運作狀態、Token 用量、會話 ID、工作目錄與上線時間 |
+| `/status` | 📈 查看目前 Agent 運作狀態、Token 用量、自動壓縮設定、會話 ID、工作目錄與上線時間 |
 | `/cancel` 或 `/stop` | 🛑 中止目前正在執行的長時間任務 |
 | `/steer <內容>` | 🔄 中止目前任務，清空已累積修正並以新指示立即重跑 |
+| `/update` | ⬆️ 從 GitHub 檢查並一鍵拉取最新版本更新 Bot |
 | `/clear` | 🧹 清理本機快取的多模態暫存檔案 |
 | `/help` | ❓ 顯示完整分類功能說明卡片 |
 
@@ -386,6 +401,14 @@ watchdog 的存活偵測也一樣：範圍太寬會讓一個**已死的 bot 看�
 **真因**：Telegram Bot 採用 CLI 單回合執行模式（`agy --print`）。LLM 在文字中承諾未來動作且未發起工具調用時，CLI 即判定回合結束並直接退出進程（Exit 0）。背後根本不存在任何常駐定時器或接續線程會替它收尾。
 
 **修法**：在 `protocol.md` 與 `agent_runner.py` 每輪提示詞中強制注入「自主閉環鐵律 (Autonomous Completion Invariant)」——嚴禁未來時態承諾，單回合必須自主連續調用工具執行到底，直到全流程 100% 落地。
+
+### 15. 自動壓縮摘要注入誤觸發自動學習並污染記憶檔
+
+**症狀**：會話超過 100 萬 Token 觸發 Pre-turn 自動壓縮後，使用者僅發送一句 `hi`，系統卻誤把整段 `【前續會話自動壓縮記憶注入】` 摘要當作使用者指正送入背景 `/learn` Reviewer，甚至把摘要內的「嚴禁 / 約束」行寫進 `USER.md` 與跨後端 `user_transcripts`。
+
+**真因**：外層 `run_agent_turn()` 將壓縮摘要包裝進 `current_prompt` 後傳入 `_run_agy_turn()` / `run_opencode_turn()`，底層結束時直接把包裝後的 `prompt`（而非使用者原始輸入 `original_prompt`）交給 `auto_learn_from_turn()`、`monitor_and_extract()` 與 `append_transcript()`。
+
+**修法**：在 `_run_agy_turn()` 與 `run_opencode_turn()` 新增 `raw_user_prompt` 參數並由外層透傳 `original_prompt`；背景記憶抽取、持續學習與滾動對話紀錄一律只消費 `raw_user_prompt`，徹底隔離系統注入層與使用者原始訊息。
 
 ---
 
