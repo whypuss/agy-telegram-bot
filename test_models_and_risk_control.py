@@ -15,6 +15,11 @@ class TestModelAliases(unittest.TestCase):
     def test_agy_model_aliases(self):
         agy_ids = {m["id"] for m in AVAILABLE_MODELS}
         cases = {
+            "neon": "Gemini 4 Neon (Medium)",
+            "neon high": "Gemini 4 Neon (High)",
+            "neon xhigh": "Gemini 4 Neon (XHigh)",
+            "neon low": "Gemini 4 Neon (Low)",
+            "orchestrator neon": "Orchestrator (Neon)",
             "hydrogen": "Gemini 4 Hydrogen (Medium)",
             "hydrogen xhigh": "Gemini 4 Hydrogen (XHigh)",
             "4 high": "Gemini 4 Hydrogen (High)",
@@ -40,13 +45,16 @@ class TestModelAliases(unittest.TestCase):
             "beam": "opencode/beam-free",
             "pickle": "opencode/big-pickle",
             "flint": "opencode/flint-40b-free",
+            "hy4": "opencode/hy4-flash-free",
             "iceman": "opencode/iceman-free",
             "inkling": "opencode/inkling-2-small-free",
             "longcat": "opencode/longcat-2.5-free",
             "mimo": "opencode/mimo-v2.6-flash-free",
-            "minimax m3.1": "opencode/minimax-m3.1-flash-free",
+            "tidepool": "opencode/tidepool-alpha-free",
             "deepseek 4.1": "opencode/deepseek-v4.1-flash-free",
-            "glm 5.3": "opencode/glm-5.3-flash-free",
+            "minimax": "minimax-cn-coding-plan/MiniMax-M3",
+            "minimax m3.1": "minimax-cn-coding-plan/MiniMax-M3.1-Flash",
+            "glm": "sensenova/glm-5.2",
         }
         for query, expected in cases.items():
             resolved = resolve_model_alias(query)

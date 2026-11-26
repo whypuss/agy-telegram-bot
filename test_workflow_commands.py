@@ -104,11 +104,30 @@ def test_diff_execution():
     check("/diff produces git status card", "代碼變更" in reply_call or "工作目錄完全乾淨" in reply_call)
 
 
+def test_update_execution():
+    print("=== /update Command Execution ===")
+    mock_update = MagicMock()
+    mock_msg = MagicMock()
+    mock_msg.reply_text = AsyncMock()
+    mock_edit_msg = MagicMock()
+    mock_edit_msg.edit_text = AsyncMock()
+    mock_msg.reply_text.return_value = mock_edit_msg
+    mock_update.message = mock_msg
+    mock_update.effective_user.id = 123456
+    mock_context = MagicMock()
+
+    with patch("config.ALLOWED_USER_IDS", [123456]):
+        asyncio.run(wf.cmd_update(mock_update, mock_context))
+        check("/update sends initial status", "正在檢查" in mock_msg.reply_text.call_args[0][0])
+        check("/update finishes execution", mock_edit_msg.edit_text.called)
+
+
 def main():
     test_duration_parsing()
     test_skills_discovery()
     test_command_prompts()
     test_diff_execution()
+    test_update_execution()
 
     print("\n" + (f"ALL PASS ({len(_results)})" if all(_results)
                   else f"FAILURES: {_results.count(False)}/{len(_results)}"))

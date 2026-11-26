@@ -41,6 +41,8 @@ from config import (
     PROXY_URL,
     REQUIRE_MENTION_IN_GROUPS,
     AGY_TIMEOUT,
+    AUTO_COMPACT_ENABLED,
+    AUTO_COMPACT_THRESHOLD,
     DEFAULT_MODEL,
     WORKSPACE_DIR,
     TEXT_BATCH_DELAY_SECONDS,
@@ -620,8 +622,8 @@ async def process_agent_turn(
 
         # Append usage footer directly to the reply text if available
         final_reply_text = reply_text
-        if turn_usage and turn_usage.get("total_tokens"):
-            tokens = turn_usage["total_tokens"]
+        if turn_usage and (turn_usage.get("total_tokens") or turn_usage.get("auto_compactions")):
+            tokens = turn_usage.get("total_tokens", 0)
             in_tok = turn_usage.get("input_tokens", 0)
             out_tok = turn_usage.get("output_tokens", 0)
             dur = turn_usage.get("duration_seconds")
@@ -630,10 +632,25 @@ async def process_agent_turn(
                 dur = max(0.1, time.time() - start_time)
             usage_footer = f"\n\n---\n⏱️ `{dur:.1f}s` · 📊 `{tokens:,}` tokens (📥 `{in_tok:,}` / 📤 `{out_tok:,}`)"
 
-            # High token warning
+            auto_compactions = turn_usage.get("auto_compactions") or []
+            if auto_compactions:
+                peak_old = max((c.get("old_tokens", 0) for c in auto_compactions), default=0)
+                usage_footer += (
+                    f"\n🔄 *已自動壓縮上下文並無縫接續工作 `{len(auto_compactions)}` 次"
+                    f"（壓縮前峰值 `{peak_old:,}` tokens），全程未中斷。*"
+                )
+
+            # High token warning / auto-compact progress indicator
             user_usage = get_user_usage_summary(uid)
             session_tok = ((user_usage or {}).get("session") or {}).get("total_tokens", 0)
-            if session_tok > 180000:
+            if AUTO_COMPACT_ENABLED and AUTO_COMPACT_THRESHOLD > 0:
+                warn_floor = int(AUTO_COMPACT_THRESHOLD * 0.8)
+                if session_tok >= warn_floor:
+                    usage_footer += (
+                        f"\n💡 *提示: 當前會話累積 `{session_tok:,}` / `{AUTO_COMPACT_THRESHOLD:,}` tokens，"
+                        "超過上限時將自動壓縮記憶並無縫續做（亦可手動執行 /compact）。*"
+                    )
+            elif session_tok > 180000:
                 usage_footer += f"\n💡 *提示: 當前會話累積達 `{session_tok:,}` tokens，建議執行 /compact 壓縮上下文以維持最佳反應速度。*"
 
             final_reply_text = f"{reply_text}{usage_footer}"
@@ -864,7 +881,13 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     caption = update.message.caption or ""
     caption = clean_mention(caption, context.bot.username)
     prompt = f"[📎 使用者傳送了視頻: {saved_path}]\n{caption}".strip()
-    await process_user_message(update, context, prompt)
+    _begin_fresh_task(uid, prompt)
+    await process_agent_turn(
+        update=update,
+        context=context,
+        prompt=prompt,
+        original_message_id=update.message.message_id,
+    )
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

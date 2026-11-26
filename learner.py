@@ -404,6 +404,7 @@ async def run_background_reviewer(
                 prompt=reviewer_prompt,
                 user_id=user_id,
                 model=model,
+                internal_call=True,
             )
         else:
             if get_agy_cooldown_remaining() > 0:
@@ -412,6 +413,8 @@ async def run_background_reviewer(
             rev_reply, _, _ = await _run_agy_turn(
                 prompt=reviewer_prompt,
                 user_id=user_id,
+                internal_call=True,
+                allow_mid_turn_yield=False,
             )
 
         if not rev_reply or rev_reply.startswith(("❌", "⏳")):

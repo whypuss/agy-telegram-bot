@@ -165,6 +165,94 @@ def cmd_unbind(user_id: str):
     print(f"✓ Successfully unbound Telegram ID: {user_id}")
     cmd_restart()
 
+def cmd_update(check_only: bool = False):
+    print("========================================")
+    print("      AGY Dedicated Gateway Update      ")
+    print("========================================")
+    
+    # Check git repo
+    if not (BASE_DIR / ".git").exists():
+        print("❌ 錯誤: 此目錄不是 Git 倉庫，無法使用自動更新。")
+        return
+
+    try:
+        old_sha = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], cwd=BASE_DIR, text=True
+        ).strip()
+        branch = subprocess.check_output(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=BASE_DIR, text=True
+        ).strip()
+        print(f"📌 當前分支: {branch} ({old_sha})")
+        print("🔍 正在檢查遠端更新...")
+        
+        fetch_res = subprocess.run(["git", "fetch", "origin", branch], cwd=BASE_DIR, capture_output=True, text=True)
+        if fetch_res.returncode != 0:
+            print(f"⚠️ 警告: 無法連接遠端倉庫 (git fetch 失敗): {fetch_res.stderr.strip()}")
+            print("嘗試直接進行本地驗證與重啟...")
+
+        remote_sha = subprocess.check_output(
+            ["git", "rev-parse", "--short", f"origin/{branch}"], cwd=BASE_DIR, text=True
+        ).strip()
+
+        if old_sha == remote_sha:
+            print(f"✅ 當前已是最新版本 ({old_sha})，代碼無需更新。")
+            if check_only:
+                return
+        else:
+            print(f"🚀 發現新版本: {old_sha} → {remote_sha}")
+            if check_only:
+                log_diff = subprocess.check_output(
+                    ["git", "log", f"{old_sha}..{remote_sha}", "--oneline", "-n", "10"],
+                    cwd=BASE_DIR, text=True
+                ).strip()
+                print("更新內容摘要:")
+                print(log_diff)
+                return
+
+            # Stash changes if any
+            status_res = subprocess.check_output(["git", "status", "--porcelain"], cwd=BASE_DIR, text=True)
+            has_stash = False
+            if status_res.strip():
+                print("📦 正在暫存本地修改 (git stash)...")
+                subprocess.run(["git", "stash"], cwd=BASE_DIR, check=True)
+                has_stash = True
+
+            print("📥 正在拉取最新代碼 (git pull --rebase)...")
+            pull_res = subprocess.run(["git", "pull", "--rebase", "origin", branch], cwd=BASE_DIR, capture_output=True, text=True)
+            if pull_res.returncode != 0:
+                print(f"❌ Git 更新失敗:\n{pull_res.stderr}")
+                if has_stash:
+                    print("⚠️ 正在還原本地暫存...")
+                    subprocess.run(["git", "stash", "pop"], cwd=BASE_DIR)
+                return
+
+            if has_stash:
+                print("📤 正在還原本地暫存 (git stash pop)...")
+                subprocess.run(["git", "stash", "pop"], cwd=BASE_DIR)
+
+            new_sha = subprocess.check_output(
+                ["git", "rev-parse", "--short", "HEAD"], cwd=BASE_DIR, text=True
+            ).strip()
+            print(f"✨ 代碼已成功升級至: {new_sha}")
+
+        # Update dependencies
+        pip_path = BASE_DIR / "venv" / "bin" / "pip"
+        req_file = BASE_DIR / "requirements.txt"
+        if pip_path.exists() and req_file.exists():
+            print("📦 正在檢查並同步 Python 依賴套件 (requirements.txt)...")
+            subprocess.run([str(pip_path), "install", "-r", str(req_file), "--quiet"])
+            print("✓ 依賴套件同步完成")
+
+        # Restart service
+        print("↻ 正在平滑重啟 Telegram Bot 守護進程...")
+        cmd_restart()
+        print("========================================")
+        print(f"🎉 agy-telegram-bot 更新並啟動完成！(版本: {old_sha} → {subprocess.check_output(['git', 'rev-parse', '--short', 'HEAD'], cwd=BASE_DIR, text=True).strip()})")
+        print("========================================")
+
+    except Exception as e:
+        print(f"❌ 更新過程中發生錯誤: {e}")
+
 def main():
     args = sys.argv[1:]
     if not args or args[0] in ("status", "info"):
@@ -177,6 +265,9 @@ def main():
         cmd_restart()
     elif args[0] == "check":
         cmd_check()
+    elif args[0] == "update":
+        check_only = "--check" in args or "-c" in args
+        cmd_update(check_only=check_only)
     elif args[0] == "logs":
         cmd_logs()
     elif args[0] == "bind":
@@ -190,7 +281,8 @@ def main():
         else:
             cmd_unbind(args[1])
     else:
-        print("Usage: agy-gateway [status|start|stop|restart|check|logs|bind <id>|unbind <id>]")
+        print("Usage: agy-gateway [status|start|stop|restart|check|update [--check]|logs|bind <id>|unbind <id>]")
 
 if __name__ == "__main__":
     main()
+

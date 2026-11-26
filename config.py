@@ -51,6 +51,19 @@ DEFAULT_MODEL: str = os.getenv("AGY_MODEL", "Gemini 4 Hydrogen (Medium)").strip(
 # Timeout per agent turn (in seconds, default: 3600 = 1 hour)
 AGY_TIMEOUT: int = int(os.getenv("AGY_TIMEOUT", "3600"))
 
+# ---------------------------------------------------------------------------
+# Auto-Compaction & Seamless Work Continuation Settings
+# ---------------------------------------------------------------------------
+# Automatically compress session context and resume unfinished work when
+# cumulative session tokens exceed AUTO_COMPACT_THRESHOLD (default: 1,000,000)
+# or when a single step's active context window nears model hard limits.
+AUTO_COMPACT_ENABLED: bool = os.getenv("AUTO_COMPACT_ENABLED", "true").lower() in ("true", "1", "yes")
+AUTO_COMPACT_THRESHOLD: int = int(os.getenv("AUTO_COMPACT_THRESHOLD", "1000000"))
+AUTO_COMPACT_CONTEXT_WINDOW_THRESHOLD: int = int(
+    os.getenv("AUTO_COMPACT_CONTEXT_WINDOW_THRESHOLD", "850000")
+)
+AUTO_COMPACT_MAX_CONTINUATIONS: int = int(os.getenv("AUTO_COMPACT_MAX_CONTINUATIONS", "5"))
+
 # Default working directory for the agent
 WORKSPACE_DIR: str = os.getenv("WORKSPACE_DIR", str(Path.home())).strip()
 

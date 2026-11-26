@@ -37,6 +37,7 @@ from session_store import (
     user_lifetime_usage,
     get_user_oc_session,
     set_user_oc_session,
+    reset_user_oc_session,
     get_user_oc_model,
     append_transcript,
     build_handoff_context,
@@ -152,6 +153,7 @@ async def run_opencode_turn(
     on_progress: Optional[Callable[[str], Coroutine]] = None,
     on_learn_notify: Optional[Callable[[str], Coroutine]] = None,
     _retried: bool = False,
+    internal_call: bool = False,
 ) -> Tuple[str, Optional[str], Optional[dict]]:
     """
     Execute a turn with the local OpenCode backend.
@@ -423,22 +425,42 @@ async def run_opencode_turn(
             # One automatic retry for transient provider errors (rate limit,
             # quota hiccups) — but never after a deliberate cancellation.
             if not _retried and user_id not in _oc_cancelled_users:
-                # If context length exceeded, automatically reset session and retry with fresh condensed prompt
+                # If context length exceeded, extract disk/transcript summary, reset session,
+                # and seamlessly resume the task with preserved context.
                 is_ctx_err = _is_context_length_error(detail)
                 if is_ctx_err and session_id:
-                    logger.warning("OpenCode hit context overflow for user %s; auto-resetting session and retrying with handoff", user_id)
+                    logger.warning("OpenCode hit context overflow for user %s; auto-compacting and resuming", user_id)
+                    from agent_runner import _extract_emergency_summary_from_disk, _build_resumed_task_prompt
+                    disk_summary = _extract_emergency_summary_from_disk(
+                        user_id, session_id, original_prompt=prompt
+                    )
                     reset_user_oc_session(user_id)
+                    user_session_usage.pop(user_id, None)
+                    save_state()
+                    resumed_prompt = (
+                        _build_resumed_task_prompt(
+                            disk_summary,
+                            prompt,
+                            is_mid_turn=True,
+                            continuation_num=1,
+                            reason="context_overflow",
+                        )
+                        if disk_summary
+                        else prompt
+                    )
                     if on_progress:
                         try:
-                            await on_progress("⚠️ 會話超出模型上下文上限，正在自動重置會話並重試...")
+                            await on_progress("⚠️ 會話超出模型上下文上限，正在自動壓縮記憶並無縫接回工作...")
                         except Exception:
                             pass
                     return await run_opencode_turn(
-                        prompt=prompt,
+                        prompt=resumed_prompt,
                         user_id=user_id,
                         model=model,
                         on_progress=on_progress,
+                        on_learn_notify=on_learn_notify,
                         _retried=True,
+                        internal_call=internal_call,
                     )
                 logger.warning(
                     "opencode exited %s for user %s with no output (detail: %s); retrying once",
@@ -487,15 +509,16 @@ async def run_opencode_turn(
         if new_session_id:
             set_user_oc_session(user_id, new_session_id)
         save_state()
-        try:
-            asyncio.create_task(asyncio.to_thread(monitor_and_extract, prompt, response_text))
-            from learner import auto_learn_from_turn
-            auto_learn_from_turn(user_id, prompt, response_text, notify_callback=on_learn_notify)
-        except Exception:
-            pass
-        # Record into the rolling cross-backend transcript for handoff
-        append_transcript(user_id, "user", "opencode", prompt)
-        append_transcript(user_id, "assistant", "opencode", response_text)
+        if not internal_call:
+            try:
+                asyncio.create_task(asyncio.to_thread(monitor_and_extract, prompt, response_text))
+                from learner import auto_learn_from_turn
+                auto_learn_from_turn(user_id, prompt, response_text, notify_callback=on_learn_notify)
+            except Exception:
+                pass
+            # Record into the rolling cross-backend transcript for handoff
+            append_transcript(user_id, "user", "opencode", prompt)
+            append_transcript(user_id, "assistant", "opencode", response_text)
     else:
         # If this turn failed and we were supposed to be on a fresh session, keep it clean
         if not session_id:

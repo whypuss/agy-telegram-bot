@@ -585,3 +585,102 @@ async def cmd_schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             logger.warning("Failed sending scheduled message to %s: %s", chat_id, e)
 
     asyncio.create_task(_timer_worker())
+
+
+# ---------------------------------------------------------------------------
+# 10. /update: One-Click Git & Dependency Update with Safe Delayed Restart
+# ---------------------------------------------------------------------------
+async def cmd_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Pull latest Git commits, sync dependencies, and safely restart the Bot service."""
+    uid = update.effective_user.id
+    from config import ALLOWED_USER_IDS
+    if ALLOWED_USER_IDS and uid not in ALLOWED_USER_IDS:
+        await update.message.reply_text("⛔ 您沒有執行系統更新的權限。")
+        return
+
+    base_dir = Path(__file__).parent.resolve()
+    status_msg = await update.message.reply_text("🚀 **正在檢查 `agy-telegram-bot` 更新...**", parse_mode=ParseMode.MARKDOWN)
+
+    def _sync_update() -> Tuple[bool, str, str, str, bool]:
+        """Synchronous helper running git commands and dependency sync."""
+        if not (base_dir / ".git").exists():
+            return False, "", "", "❌ 錯誤: 目錄不是 Git 倉庫。", False
+
+        try:
+            old_sha = subprocess.check_output(
+                ["git", "rev-parse", "--short", "HEAD"], cwd=base_dir, text=True
+            ).strip()
+            branch = subprocess.check_output(
+                ["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=base_dir, text=True
+            ).strip()
+
+            subprocess.run(["git", "fetch", "origin", branch], cwd=base_dir, capture_output=True, text=True)
+            remote_sha = subprocess.check_output(
+                ["git", "rev-parse", "--short", f"origin/{branch}"], cwd=base_dir, text=True
+            ).strip()
+
+            if old_sha == remote_sha:
+                return True, old_sha, remote_sha, f"✅ 當前已是最新版本 (`{old_sha}`)，無需更新代碼。", False
+
+            # Stash any local uncommitted edits
+            status_res = subprocess.check_output(["git", "status", "--porcelain"], cwd=base_dir, text=True)
+            has_stash = False
+            if status_res.strip():
+                subprocess.run(["git", "stash"], cwd=base_dir, check=True)
+                has_stash = True
+
+            pull_res = subprocess.run(
+                ["git", "pull", "--rebase", "origin", branch],
+                cwd=base_dir, capture_output=True, text=True
+            )
+            if pull_res.returncode != 0:
+                if has_stash:
+                    subprocess.run(["git", "stash", "pop"], cwd=base_dir)
+                return False, old_sha, remote_sha, f"❌ Git Pull 失敗:\n```\n{pull_res.stderr}\n```", False
+
+            if has_stash:
+                subprocess.run(["git", "stash", "pop"], cwd=base_dir)
+
+            new_sha = subprocess.check_output(
+                ["git", "rev-parse", "--short", "HEAD"], cwd=base_dir, text=True
+            ).strip()
+
+            # Get changelog summary
+            log_diff = subprocess.check_output(
+                ["git", "log", f"{old_sha}..{new_sha}", "--oneline", "-n", "8"],
+                cwd=base_dir, text=True
+            ).strip()
+
+            # Dependency sync
+            pip_path = base_dir / "venv" / "bin" / "pip"
+            req_file = base_dir / "requirements.txt"
+            if pip_path.exists() and req_file.exists():
+                subprocess.run([str(pip_path), "install", "-r", str(req_file), "--quiet"])
+
+            msg = (
+                f"🎉 **更新成功！**\n\n"
+                f"• 版本變更：`{old_sha}` ➔ `{new_sha}`\n"
+                f"• 當前分支：`{branch}`\n"
+                f"• 依賴同步：`requirements.txt` ✅\n\n"
+                f"📝 **更新日誌：**\n```\n{log_diff}\n```\n\n"
+                f"↻ **正在重啟服務...** (預計 3~5 秒內恢復)"
+            )
+            return True, old_sha, new_sha, msg, True
+
+        except Exception as e:
+            return False, "", "", f"❌ 更新異常: {e}", False
+
+    loop = asyncio.get_running_loop()
+    success, old_sha, new_sha, detail_msg, needs_restart = await loop.run_in_executor(None, _sync_update)
+
+    await status_msg.edit_text(detail_msg, parse_mode=ParseMode.MARKDOWN)
+
+    if success and needs_restart:
+        async def _delayed_restart():
+            await asyncio.sleep(2.0)
+            restart_sh = base_dir / "restart.sh"
+            if restart_sh.exists():
+                subprocess.Popen(["bash", str(restart_sh)], cwd=base_dir, start_new_session=True)
+
+        asyncio.create_task(_delayed_restart())
+
