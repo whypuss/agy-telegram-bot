@@ -684,3 +684,51 @@ async def cmd_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
         asyncio.create_task(_delayed_restart())
 
+
+async def cmd_restart(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Safely restart this specific Bot service via its isolated restart.sh."""
+    import json
+    import os
+    import time
+
+    uid = update.effective_user.id
+    from config import ALLOWED_USER_IDS
+    if ALLOWED_USER_IDS and uid not in ALLOWED_USER_IDS:
+        await update.message.reply_text("⛔ 您沒有重啟服務的權限。")
+        return
+
+    base_dir = Path(__file__).parent.resolve()
+    restart_sh = base_dir / "restart.sh"
+    if not restart_sh.exists():
+        await update.message.reply_text("❌ 找不到 `restart.sh`，無法執行重啟。", parse_mode=ParseMode.MARKDOWN)
+        return
+
+    old_pid = os.getpid()
+    notify_file = base_dir / ".restart_notify.json"
+    try:
+        notify_file.write_text(
+            json.dumps({
+                "chat_id": update.effective_chat.id,
+                "thread_id": getattr(update.message, "message_thread_id", None),
+                "old_pid": old_pid,
+                "ts": time.time(),
+            }),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+    await update.message.reply_text(
+        f"🔄 **正在平滑重啟本 Bot 服務...**\n"
+        f"• 當前 PID：`{old_pid}`\n"
+        f"• 預計 3～5 秒內完成並回報新 PID",
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
+    async def _delayed_restart():
+        await asyncio.sleep(1.5)
+        subprocess.Popen(["bash", str(restart_sh)], cwd=base_dir, start_new_session=True)
+
+    asyncio.create_task(_delayed_restart())
+
+

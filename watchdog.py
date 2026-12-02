@@ -71,22 +71,44 @@ def is_telegram_api_reachable() -> bool:
 ERROR_LOG = BASE_DIR / "bot.err.log"
 ERROR_WINDOW_SECONDS = 600      # look back 10 minutes
 ERROR_STORM_THRESHOLD = 50      # sustained errors, not the odd blip
+LOG_STALE_SECONDS = 180         # polling writes ~every 10s; 3 min silence = hung polling/pool
 FD_USAGE_RATIO = 0.8            # fraction of the soft limit that counts as a leak
 RESTART_COOLDOWN_SECONDS = 900  # never restart more than once per 15 minutes
 LAST_RESTART_FILE = BASE_DIR / ".watchdog_last_restart"
 ACTIVE_TASK_FILE = Path(os.getenv("ACTIVE_TASK_FILE", str(Path.home() / ".gemini" / "tg_bot_active_task.json")))
 
 
-def is_agent_active() -> bool:
-    """Check if an agent task is actively executing (via active task indicator or running child processes)."""
-    if ACTIVE_TASK_FILE.exists():
-        return True
+BOT_MATCH_PATTERN = "projects/agy-telegram-bot/bot.py"
+ACTIVE_TASK_STALE_SECONDS = 180
+
+
+def _get_bot_pid() -> str | None:
+    """Return the PID of this specific bot instance, or None if not running."""
     try:
-        res = subprocess.run(["pgrep", "-f", "agy.*--print"], capture_output=True, text=True)
-        if res.returncode == 0 and res.stdout.strip():
-            return True
+        res = subprocess.run(["pgrep", "-f", BOT_MATCH_PATTERN], capture_output=True, text=True)
+        return res.stdout.strip().splitlines()[0] if res.stdout.strip() else None
     except Exception:
-        pass
+        return None
+
+
+def is_agent_active() -> bool:
+    """Check if THIS bot instance has an actively running agent task (strictly isolated by PID)."""
+    pid = _get_bot_pid()
+    if pid:
+        try:
+            res = subprocess.run(["pgrep", "-P", pid], capture_output=True, text=True)
+            if res.returncode == 0 and res.stdout.strip():
+                return True
+        except Exception:
+            pass
+    if ACTIVE_TASK_FILE.exists():
+        try:
+            # Fresh marker protects a task that is just starting; stale orphaned marker
+            # without any child process must not suppress auto-recovery forever.
+            if (time.time() - ACTIVE_TASK_FILE.stat().st_mtime) < ACTIVE_TASK_STALE_SECONDS:
+                return True
+        except OSError:
+            pass
     return False
 
 
@@ -249,6 +271,16 @@ def check_alive_but_broken() -> bool:
         log(f"[Watchdog] error storm: {errors} ERROR lines in the last "
             f"{ERROR_WINDOW_SECONDS // 60} min (threshold {ERROR_STORM_THRESHOLD}).")
         return True
+
+    try:
+        if ERROR_LOG.exists():
+            silent_for = time.time() - ERROR_LOG.stat().st_mtime
+            if silent_for >= LOG_STALE_SECONDS:
+                log(f"[Watchdog] polling heartbeat stale: bot.err.log silent for "
+                    f"{int(silent_for)}s (threshold {LOG_STALE_SECONDS}s).")
+                return True
+    except OSError as e:
+        log(f"[Watchdog] log-staleness check failed: {e}")
 
     return False
 

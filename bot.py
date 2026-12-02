@@ -1657,22 +1657,66 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 # Network Resilience & Polling Error Recovery (Hermes Style)
 # ---------------------------------------------------------------------------
 
-async def drain_polling_connections(app: Application) -> None:
-    """Reset the httpx connection pool used for getUpdates polling."""
+_pool_drain_lock: Optional[asyncio.Lock] = None
+_last_pool_drain_ts: float = 0.0
+_consecutive_net_errors: int = 0
+_last_net_error_ts: float = 0.0
+POOL_DRAIN_COOLDOWN_SECONDS = 30.0
+NET_ERROR_RESET_WINDOW_SECONDS = 60.0
+NET_ERROR_DRAIN_THRESHOLD = 3
+
+
+async def drain_polling_connections(app: Application, include_api_pool: bool = False) -> None:
+    """Reset the httpx connection pool(s) to recover from half-open/closed proxy sockets."""
+    global _pool_drain_lock, _last_pool_drain_ts
     if not (app and app.bot):
         return
-    try:
-        polling_req = app.bot._request[0]  # noqa: SLF001
-        await polling_req.shutdown()
-        await polling_req.initialize()
-        logger.debug("Polling connection pool drained successfully")
-    except Exception as e:
-        logger.debug("Failed draining polling pool: %s", e)
+    if _pool_drain_lock is None:
+        _pool_drain_lock = asyncio.Lock()
+    now = time.monotonic()
+    if now - _last_pool_drain_ts < POOL_DRAIN_COOLDOWN_SECONDS:
+        return
+    async with _pool_drain_lock:
+        now = time.monotonic()
+        if now - _last_pool_drain_ts < POOL_DRAIN_COOLDOWN_SECONDS:
+            return
+        _last_pool_drain_ts = now
+        targets = (0, 1) if include_api_pool else (0,)
+        for idx in targets:
+            try:
+                req = app.bot._request[idx]  # noqa: SLF001
+                await req.shutdown()
+                await req.initialize()
+                logger.warning("HTTPX connection pool[%d] drained and re-initialized", idx)
+            except Exception as e:
+                logger.warning("Failed draining connection pool[%d]: %s", idx, e)
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Log uncaught errors gracefully."""
-    logger.error("Exception while handling an update: %s", context.error, exc_info=context.error)
+    """Log uncaught errors gracefully and self-heal poisoned httpx pools."""
+    global _consecutive_net_errors, _last_net_error_ts
+    err = context.error
+    logger.error("Exception while handling an update: %s", err, exc_info=err)
+
+    if isinstance(err, (TimedOut, NetworkError)):
+        now = time.monotonic()
+        if now - _last_net_error_ts > NET_ERROR_RESET_WINDOW_SECONDS:
+            _consecutive_net_errors = 0
+        _last_net_error_ts = now
+        _consecutive_net_errors += 1
+
+        is_pool_timeout = isinstance(err, TimedOut) and "Pool timeout" in str(err)
+        if is_pool_timeout or _consecutive_net_errors >= NET_ERROR_DRAIN_THRESHOLD:
+            logger.warning(
+                "Triggering self-healing connection pool reset (pool_timeout=%s, streak=%d)",
+                is_pool_timeout,
+                _consecutive_net_errors,
+            )
+            _consecutive_net_errors = 0
+            await drain_polling_connections(
+                context.application,
+                include_api_pool=is_pool_timeout,
+            )
 
 
 async def post_init(app: Application) -> None:
@@ -1711,6 +1755,27 @@ async def post_init(app: Application) -> None:
         except Exception as e:
             logger.warning("Failed processing interrupted task marker: %s", e)
 
+    # Notify user if this boot was triggered by /restart
+    restart_notify = Path(__file__).parent.resolve() / ".restart_notify.json"
+    if restart_notify.exists():
+        try:
+            raw = restart_notify.read_text(encoding="utf-8").strip()
+            restart_notify.unlink(missing_ok=True)
+            if raw:
+                rdata = json.loads(raw)
+                rchat = rdata.get("chat_id")
+                rthread = rdata.get("thread_id")
+                old_pid = rdata.get("old_pid", "?")
+                if rchat:
+                    await app.bot.send_message(
+                        chat_id=rchat,
+                        text=f"✅ **Bot 服務重啟完成！**\n• PID：`{old_pid}` ➔ `{os.getpid()}`",
+                        parse_mode=ParseMode.MARKDOWN,
+                        message_thread_id=rthread,
+                    )
+        except Exception as e:
+            logger.warning("Failed sending restart completion notice: %s", e)
+
 
 
 
@@ -1732,11 +1797,16 @@ def main() -> None:
         ApplicationBuilder()
         .token(TELEGRAM_BOT_TOKEN)
         .post_init(post_init)
+        .connection_pool_size(32)
+        .get_updates_connection_pool_size(8)
         .connect_timeout(15.0)
         .read_timeout(30.0)
         .write_timeout(30.0)
         .pool_timeout(15.0)
+        .get_updates_connect_timeout(15.0)
         .get_updates_read_timeout(35.0)
+        .get_updates_write_timeout(15.0)
+        .get_updates_pool_timeout(15.0)
     )
 
     # Proxy Support
@@ -1758,6 +1828,8 @@ def main() -> None:
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=False,
+        bootstrap_retries=-1,
+        timeout=10,
     )
 
 
@@ -1774,6 +1846,7 @@ from workflow_commands import (
     cmd_diff,
     cmd_schedule,
     cmd_update,
+    cmd_restart,
 )
 
 # Single source of truth for commands: (aliases, handler, menu description).
@@ -1803,6 +1876,7 @@ COMMAND_SPEC = [
     (["diff"],                                 cmd_diff,      "🔍 零 Token 即時檢視工作目錄代碼變更 (Git Diff)"),
     (["schedule"],                             cmd_schedule,  "⏱️ 設定倒數計時提醒或定時背景任務"),
     (["update", "upgrade"],                    cmd_update,    "🚀 一鍵更新代碼與依賴並平滑重啟服務 (Hermes-style Update)"),
+    (["restart", "reboot"],                    cmd_restart,   "🔄 平滑重啟本 Bot 服務並載入最新程式碼"),
     (["help"],                                 cmd_help,      "📖 顯示說明手冊"),
 ]
 
